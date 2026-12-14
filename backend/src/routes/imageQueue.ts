@@ -7,7 +7,7 @@ import { Hono } from 'hono'
 import { success, badRequest } from '../utils/response.js'
 import { getActiveConfig, getConfigById } from '../services/ai.js'
 import { isQwenJobsTask } from '../services/sys-task.js'
-import { getQwenCapacity, getQwenEstimate, isFluxJobsConfig, pickQwenSize, type QwenJobMode } from '../services/adapters/qwen-jobs-client.js'
+import { getQwenCapacity, getQwenEstimate, h3ImageModelId, H3_IMAGE_MODEL, isFluxJobsConfig, pickQwenSize, type QwenJobMode } from '../services/adapters/qwen-jobs-client.js'
 
 const app = new Hono()
 
@@ -30,9 +30,12 @@ app.get('/estimate', async (c) => {
   if (isFluxJobsConfig(config) && mode === 'image_edit') mode = 'reference_to_image'
   const [width, height] = pickQwenSize(mode === 'reference_to_image' && !size ? '1024x1024' : size)
 
-  // 队列按模型分卡（qwen-image-2.1 → 110/202，minimax-h3-image → .24）：
+  // 队列按模型分卡（qwen-image-2.1 → 110/202，H3-Image 家族 → .24 / V100）：
   // 估计与在线卡数都只算本模型的 worker，旧 central 不带 model 字段时回退全量。
-  const model = (config.model || '').toLowerCase() === 'minimax-h3-image' ? 'minimax-h3-image' : 'qwen-image-2.1'
+  // 估计的 model 参数统一用 H3_IMAGE_MODEL 桶（两个 H3 id 的队列都认这个家族桶），
+  // 在线卡数则按家族匹配：V100 队列的 worker 汇报的是 v100-h3-image 而非 minimax-h3-image。
+  const h3Id = h3ImageModelId(config.model)
+  const model = h3Id ? H3_IMAGE_MODEL : 'qwen-image-2.1'
   try {
     const [estimate, capacity] = await Promise.all([
       getQwenEstimate(config, mode === 'image_edit'
@@ -40,7 +43,7 @@ app.get('/estimate', async (c) => {
         : { mode, width, height, references, model }),
       getQwenCapacity(config),
     ])
-    const modelWorkers = capacity.workers.filter(w => (w.model || 'qwen-image-2.1') === model)
+    const modelWorkers = capacity.workers.filter(w => h3Id ? h3ImageModelId(w.model) !== null : (w.model || 'qwen-image-2.1') === model)
     const onlineWorkers = modelWorkers.length
       ? modelWorkers.filter(w => w.state !== 'offline').length
       : Math.max(0, capacity.total - capacity.offline)

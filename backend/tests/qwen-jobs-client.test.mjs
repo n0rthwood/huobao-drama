@@ -194,3 +194,28 @@ test('image job body: minimax-h3-image carries model + fixed 6 steps and <Pictur
   // 换厂商重试：旧稿里的 <imageN> 也渲染成 <Picture N>
   assert.equal(result.pictureFromImageTag.prompt, '<Picture 1> 的形制')
 })
+test('image job body: v100-h3-image sends the selected id verbatim with the same H3 rules (Issue #131)', () => {
+  const result = runInBackend(`
+    const out = {
+      t2i: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', model: 'v100-h3-image', fileIds: [], isKeyframe: false, flux: false }),
+      keyframe: client.buildImageJobBody({ prompt: '以 @参考图1 的形制', size: '1344x768', model: 'v100-h3-image', fileIds: ['f1'], isKeyframe: true, flux: false }),
+      edit: client.buildImageJobBody({ prompt: '以 @参考图1 的形制', size: '1344x768', model: 'v100-h3-image', fileIds: ['f1'], isKeyframe: false, flux: false }),
+      upper: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', model: 'V100-H3-Image', fileIds: [], isKeyframe: false, flux: false }),
+      h3Id: [client.h3ImageModelId('v100-h3-image'), client.h3ImageModelId('minimax-h3-image'), client.h3ImageModelId('qwen-image-2.1'), client.h3ImageModelId(null)],
+    }
+    process.stdout.write(JSON.stringify(out))
+  `)
+  assert.deepEqual(result.t2i, { mode: 'text_to_image', model: 'v100-h3-image', steps: 6, prompt: 'P', metadata: {}, width: 1024, height: 1024 })
+  assert.deepEqual(result.keyframe, {
+    mode: 'reference_to_image', model: 'v100-h3-image', steps: 6,
+    prompt: '以 <Picture 1> 的形制', metadata: {},
+    width: 1344, height: 768, reference_images: ['f1'],
+  })
+  assert.deepEqual(result.edit, {
+    mode: 'image_edit', model: 'v100-h3-image', steps: 6,
+    prompt: '以 <Picture 1> 的形制', metadata: {},
+    reference_images: ['f1'],
+  })
+  assert.equal(result.upper.model, 'v100-h3-image')
+  assert.deepEqual(result.h3Id, ['v100-h3-image', 'minimax-h3-image', null, null])
+})
