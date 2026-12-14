@@ -23,13 +23,22 @@ export const QWEN_JOBS_IDS_CHUNK = 100
 
 /** qwen-jobs 统一队列的 MiniMax-H3-Image 模型 id（.24 双 8G worker；6 步 PDD、无 CFG、32px 网格） */
 export const H3_IMAGE_MODEL = 'minimax-h3-image'
+/** H3-Image 家族的全部队列模型 id（.24 的 minimax-h3-image 与 V100 队列的 v100-h3-image，Issue #131）：
+ *  都按同一套规则组装（<Picture N>、固定 6 步、无 CFG），但请求体必须带所选 id 原值，
+ *  由各队列按自己的 canonical id 路由；不在表内的模型则不带 model、由队列缺省到 Qwen-Image。 */
+export const H3_IMAGE_MODELS: Record<string, true> = { [H3_IMAGE_MODEL]: true, 'v100-h3-image': true }
+/** 所选模型是否为 H3-Image 家族成员；是则返回小写规范 id（请求体应发送这个值），否则 null */
+export function h3ImageModelId(model: string | null | undefined): string | null {
+  const id = (model || '').trim().toLowerCase()
+  return H3_IMAGE_MODELS[id] ? id : null
+}
 
 export type QwenJobMode = 'text_to_image' | 'image_edit' | 'reference_to_image'
 export type QwenJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 
 export interface QwenJobRequest {
   mode: QwenJobMode
-  /** 队列模型选择：缺省 qwen-image-2.1；minimax-h3-image 走 .24 双 8G worker */
+  /** 队列模型选择：缺省 qwen-image-2.1；H3-Image 家族 id（见 H3_IMAGE_MODELS）按所选 id 发送 */
   model?: string
   prompt: string
   negative_prompt?: string
@@ -177,7 +186,7 @@ export interface ImageJobBodyOptions {
   posterMode?: string | null
   /** 画幅锁定（Issue #94）：有参考图也必须按 size 出图（场景按项目画幅、资产画幅版本） */
   aspectLocked?: boolean
-  /** 队列模型 id（config.model / record.model）；minimax-h3-image 时按 H3-Image 规则组装 */
+  /** 队列模型 id（record.model 优先于 config.model）；H3-Image 家族 id 时按 H3-Image 规则组装 */
   model?: string | null
 }
 
@@ -187,7 +196,7 @@ export const FLUX_REFS_DROPPED_NOTE = 'flux_reference_to_image_only_takes_1_refe
 /**
  * qwen-jobs 图片任务请求体组装（generation.ts 唯一构造点）。
  * - Qwen：无参考图 text_to_image；关键帧/画幅锁定 reference_to_image（带画幅）；其余 image_edit（跟随第 1 张参考图，不带画幅），提示词补 <imageN> 标记。
- * - H3-Image（model=minimax-h3-image）：模式选择与 Qwen 相同，但显式带 model、固定 6 步（PDD 蒸馏头只认 6 步）、
+ * - H3-Image（model ∈ H3_IMAGE_MODELS）：模式选择与 Qwen 相同，但显式带所选 model id、固定 6 步（PDD 蒸馏头只认 6 步）、
  *   引用渲染成 <Picture N>；无 CFG，不带 negative_prompt。
  * - FLUX：无参考图 text_to_image；有参考图一律 reference_to_image（img2img，只带第 1 张参考图，
  *   画幅照常、显式 denoising_strength），提示词不加 <imageN>（FLUX 不解析）。
@@ -208,7 +217,8 @@ export function buildImageJobBody(opts: ImageJobBodyOptions): QwenJobRequest {
       ...(refs.length ? { reference_images: refs, denoising_strength: FLUX_DENOISING_STRENGTH } : {}),
     }
   }
-  const h3img = (opts.model || '').toLowerCase() === H3_IMAGE_MODEL
+  const h3ModelId = h3ImageModelId(opts.model)
+  const h3img = h3ModelId !== null
   // Poster initial 需要按剧集画幅出图；composite/layers 的第一张参考图已是 Poster 画幅，
   // 用 image_edit 跟随它并保留文字保真度。
   // 画幅锁定（#94）同理走 reference_to_image：image_edit 不带 width/height，输出一定跟随参考图比例。
@@ -216,7 +226,7 @@ export function buildImageJobBody(opts: ImageJobBodyOptions): QwenJobRequest {
   const mode: QwenJobMode = !fileIds.length ? 'text_to_image' : fixedAspect ? 'reference_to_image' : 'image_edit'
   return {
     mode,
-    ...(h3img ? { model: H3_IMAGE_MODEL, steps: 6 } : {}),
+    ...(h3ModelId ? { model: h3ModelId, steps: 6 } : {}),
     prompt: withReferenceHint(prompt, fileIds.length, 'qwen-jobs', h3img),
     metadata: {},
     ...(mode === 'image_edit' ? {} : { width, height }),
