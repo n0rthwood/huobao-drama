@@ -34,10 +34,12 @@ export function h3ImageModelId(model: string | null | undefined): string | null 
 }
 
 /** 非 H3 家族的显式队列模型（Issue #132）：所选模型命中表时，请求体带归一化小写 id
- *  与表内固定步数（omni-uncensored = vidgen qwen_omni 同口径，8 步 Turbo）。
+ *  与表内固定步数（omni-uncensored = vidgen qwen_omni 同口径，8 步 Turbo）；
+ *  max_pixels 是该模型的 worker 像素上限（uncensored 8G worker 强制 width*height ≤ 1024²，
+ *  超限 422），命中时把 pickQwenSize 结果按比例缩到上限内。
  *  不在表内的模型名维持现状：不带 model、由队列缺省路由到 Qwen-Image；本表不是模型名校验。 */
-export const QWEN_QUEUE_MODELS: Record<string, { steps?: number }> = {
-  'qwen-image-2.1-omni-uncensored': { steps: 8 },
+export const QWEN_QUEUE_MODELS: Record<string, { steps?: number; max_pixels?: number }> = {
+  'qwen-image-2.1-omni-uncensored': { steps: 8, max_pixels: 1024 * 1024 },
 }
 
 export type QwenJobMode = 'text_to_image' | 'image_edit' | 'reference_to_image'
@@ -154,6 +156,15 @@ export function pickQwenSize(size: string | null | undefined): [number, number] 
   return [snap(w), snap(h)]
 }
 
+/** 按比例缩到像素上限内并对齐 32（模型级 worker 上限，Issue #132）。
+ *  floor 保证乘积不超上限；小于 MIN_SIDE 的维度抬到 MIN_SIDE（与 pickQwenSize 同口径）。 */
+function fitPixels(width: number, height: number, maxPixels: number): [number, number] {
+  if (width * height <= maxPixels) return [width, height]
+  const scale = Math.sqrt(maxPixels / (width * height))
+  const snap = (v: number) => Math.max(MIN_SIDE, Math.floor((v * scale) / 32) * 32)
+  return [snap(width), snap(height)]
+}
+
 /**
  * 提示词里的参考图引用：中性写法 `@参考图N` 与其它厂商的 `图片N` 都渲染成本厂商的写法
  * （qwen-jobs → `<imageN>`，其余厂商 → `图片N`，见 services/asset-reference-prompt.ts）。
@@ -234,12 +245,14 @@ export function buildImageJobBody(opts: ImageJobBodyOptions): QwenJobRequest {
   // 画幅锁定（#94）同理走 reference_to_image：image_edit 不带 width/height，输出一定跟随参考图比例。
   const fixedAspect = isKeyframe || opts.posterMode === 'initial' || opts.aspectLocked === true
   const mode: QwenJobMode = !fileIds.length ? 'text_to_image' : fixedAspect ? 'reference_to_image' : 'image_edit'
+  // 模型像素上限（Issue #132）：uncensored 8G worker 强制 width*height ≤ 1024²，命中即缩
+  const [outW, outH] = queueCfg?.max_pixels ? fitPixels(width, height, queueCfg.max_pixels) : [width, height]
   return {
     mode,
     ...(h3ModelId ? { model: h3ModelId, steps: 6 } : queueCfg ? { model: queueId, ...(queueCfg.steps ? { steps: queueCfg.steps } : {}) } : {}),
     prompt: withReferenceHint(prompt, fileIds.length, 'qwen-jobs', h3img),
     metadata: {},
-    ...(mode === 'image_edit' ? {} : { width, height }),
+    ...(mode === 'image_edit' ? {} : { width: outW, height: outH }),
     ...(fileIds.length ? { reference_images: fileIds } : {}),
   }
 }

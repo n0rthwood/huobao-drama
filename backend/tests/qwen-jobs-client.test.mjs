@@ -253,5 +253,37 @@ test('image job body: qwen-image-2.1-omni-uncensored carries the normalized mode
     assert.equal('model' in result[key], false, key)
     assert.equal('steps' in result[key], false, key)
   }
-  assert.deepEqual(result.table, { 'qwen-image-2.1-omni-uncensored': { steps: 8 } })
+  assert.deepEqual(result.table, { 'qwen-image-2.1-omni-uncensored': { steps: 8, max_pixels: 1024 * 1024 } })
+})
+
+test('image job body: uncensored model caps oversized sizes to its 1024² worker limit, other models untouched (Issue #132)', () => {
+  const result = runInBackend(`
+    const out = {
+      charT2i: client.buildImageJobBody({ prompt: 'P', size: '1920x1080', model: 'qwen-image-2.1-omni-uncensored', fileIds: [], isKeyframe: false, flux: false }),
+      sceneKeyframe: client.buildImageJobBody({ prompt: 'P', size: '1080x1920', model: 'qwen-image-2.1-omni-uncensored', fileIds: ['f1'], isKeyframe: true, flux: false }),
+      propSquare: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', model: 'qwen-image-2.1-omni-uncensored', fileIds: [], isKeyframe: false, flux: false }),
+      plainChar: client.buildImageJobBody({ prompt: 'P', size: '1920x1080', model: 'qwen-image-2.1', fileIds: [], isKeyframe: false, flux: false }),
+      h3Char: client.buildImageJobBody({ prompt: 'P', size: '1920x1080', model: 'minimax-h3-image', fileIds: [], isKeyframe: false, flux: false }),
+    }
+    process.stdout.write(JSON.stringify(out))
+  `)
+  const LIMIT = 1024 * 1024
+  // 角色定妆照 1920×1088 → 1344×768（1.03MP、32 对齐、带上限内的 model+steps）
+  assert.deepEqual([result.charT2i.width, result.charT2i.height], [1344, 768])
+  assert.ok(result.charT2i.width * result.charT2i.height <= LIMIT)
+  assert.equal(result.charT2i.model, 'qwen-image-2.1-omni-uncensored')
+  assert.equal(result.charT2i.steps, 8)
+  // 场景 9:16 1088×1920 → 768×1344；画幅偏差 1.59% < 2%（#94 aspect_locked 完成校验）
+  assert.deepEqual([result.sceneKeyframe.width, result.sceneKeyframe.height], [768, 1344])
+  assert.ok(result.sceneKeyframe.width * result.sceneKeyframe.height <= LIMIT)
+  const ratio = result.sceneKeyframe.width / result.sceneKeyframe.height
+  assert.ok(Math.abs(ratio - 9 / 16) / (9 / 16) < 0.02)
+  // 已在上限内：1024×1024 不变
+  assert.deepEqual([result.propSquare.width, result.propSquare.height], [1024, 1024])
+  // 表外模型不受上限影响：qwen-image-2.1 与 H3 保持 pickQwenSize 原结果（1920×1088）
+  assert.deepEqual([result.plainChar.width, result.plainChar.height], [1920, 1088])
+  assert.deepEqual([result.h3Char.width, result.h3Char.height], [1920, 1088])
+  assert.equal(result.h3Char.model, 'minimax-h3-image')
+  assert.equal(result.h3Char.steps, 6)
+  assert.equal('model' in result.plainChar, false)
 })
