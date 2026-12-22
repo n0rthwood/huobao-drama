@@ -219,3 +219,39 @@ test('image job body: v100-h3-image sends the selected id verbatim with the same
   assert.equal(result.upper.model, 'v100-h3-image')
   assert.deepEqual(result.h3Id, ['v100-h3-image', 'minimax-h3-image', null, null])
 })
+
+test('image job body: qwen-image-2.1-omni-uncensored carries the normalized model id and fixed 8 steps (Issue #132)', () => {
+  const result = runInBackend(`
+    const out = {
+      t2i: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', model: 'qwen-image-2.1-omni-uncensored', fileIds: [], isKeyframe: false, flux: false }),
+      keyframe: client.buildImageJobBody({ prompt: '以 @参考图1 的形制', size: '768x1344', model: 'qwen-image-2.1-omni-uncensored', fileIds: ['f1'], isKeyframe: true, flux: false }),
+      edit: client.buildImageJobBody({ prompt: '以 @参考图1 的形制', size: '1024x1024', model: 'qwen-image-2.1-omni-uncensored', fileIds: ['f1'], isKeyframe: false, flux: false }),
+      upper: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', model: ' Qwen-Image-2.1-Omni-Uncensored ', fileIds: [], isKeyframe: false, flux: false }),
+      plainQwen: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', model: 'qwen-image-2.1', fileIds: [], isKeyframe: false, flux: false }),
+      unknown: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', model: 'some-typo-model', fileIds: [], isKeyframe: false, flux: false }),
+      noModel: client.buildImageJobBody({ prompt: 'P', size: '1024x1024', fileIds: [], isKeyframe: false, flux: false }),
+      table: client.QWEN_QUEUE_MODELS,
+    }
+    process.stdout.write(JSON.stringify(out))
+  `)
+  assert.deepEqual(result.t2i, { mode: 'text_to_image', model: 'qwen-image-2.1-omni-uncensored', steps: 8, prompt: 'P', metadata: {}, width: 1024, height: 1024 })
+  assert.deepEqual(result.keyframe, {
+    mode: 'reference_to_image', model: 'qwen-image-2.1-omni-uncensored', steps: 8,
+    prompt: '以 <image1> 的形制', metadata: {},
+    width: 768, height: 1344, reference_images: ['f1'],
+  })
+  assert.deepEqual(result.edit, {
+    mode: 'image_edit', model: 'qwen-image-2.1-omni-uncensored', steps: 8,
+    prompt: '以 <image1> 的形制', metadata: {},
+    reference_images: ['f1'],
+  })
+  // 大小写与首尾空白归一为小写规范 id
+  assert.equal(result.upper.model, 'qwen-image-2.1-omni-uncensored')
+  assert.equal(result.upper.steps, 8)
+  // 缺省路由语义不变：qwen-image-2.1、未知模型名与未配置都不带 model/steps
+  for (const key of ['plainQwen', 'unknown', 'noModel']) {
+    assert.equal('model' in result[key], false, key)
+    assert.equal('steps' in result[key], false, key)
+  }
+  assert.deepEqual(result.table, { 'qwen-image-2.1-omni-uncensored': { steps: 8 } })
+})

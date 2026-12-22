@@ -33,6 +33,13 @@ export function h3ImageModelId(model: string | null | undefined): string | null 
   return H3_IMAGE_MODELS[id] ? id : null
 }
 
+/** 非 H3 家族的显式队列模型（Issue #132）：所选模型命中表时，请求体带归一化小写 id
+ *  与表内固定步数（omni-uncensored = vidgen qwen_omni 同口径，8 步 Turbo）。
+ *  不在表内的模型名维持现状：不带 model、由队列缺省路由到 Qwen-Image；本表不是模型名校验。 */
+export const QWEN_QUEUE_MODELS: Record<string, { steps?: number }> = {
+  'qwen-image-2.1-omni-uncensored': { steps: 8 },
+}
+
 export type QwenJobMode = 'text_to_image' | 'image_edit' | 'reference_to_image'
 export type QwenJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 
@@ -219,6 +226,9 @@ export function buildImageJobBody(opts: ImageJobBodyOptions): QwenJobRequest {
   }
   const h3ModelId = h3ImageModelId(opts.model)
   const h3img = h3ModelId !== null
+  // 非 H3 显式队列模型（Issue #132）：命中表后带归一化小写 id 与固定步数；未命中维持缺省路由
+  const queueId = (opts.model || '').trim().toLowerCase()
+  const queueCfg = !h3ModelId && QWEN_QUEUE_MODELS[queueId] ? QWEN_QUEUE_MODELS[queueId] : null
   // Poster initial 需要按剧集画幅出图；composite/layers 的第一张参考图已是 Poster 画幅，
   // 用 image_edit 跟随它并保留文字保真度。
   // 画幅锁定（#94）同理走 reference_to_image：image_edit 不带 width/height，输出一定跟随参考图比例。
@@ -226,7 +236,7 @@ export function buildImageJobBody(opts: ImageJobBodyOptions): QwenJobRequest {
   const mode: QwenJobMode = !fileIds.length ? 'text_to_image' : fixedAspect ? 'reference_to_image' : 'image_edit'
   return {
     mode,
-    ...(h3ModelId ? { model: h3ModelId, steps: 6 } : {}),
+    ...(h3ModelId ? { model: h3ModelId, steps: 6 } : queueCfg ? { model: queueId, ...(queueCfg.steps ? { steps: queueCfg.steps } : {}) } : {}),
     prompt: withReferenceHint(prompt, fileIds.length, 'qwen-jobs', h3img),
     metadata: {},
     ...(mode === 'image_edit' ? {} : { width, height }),
