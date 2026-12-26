@@ -13,6 +13,12 @@
  */
 import { createHash } from 'node:crypto'
 import type { AIConfig } from './types'
+import {
+  backendOf, type BackendOpts, NEWAPI_BACKEND, type NewApiFilePart, type NewApiSubmitResult,
+  cancelIsDone, cancelNewApiTask, downloadNewApiArtifact, evictNewApiRefs, listNewApiArtifacts,
+  mapHostStatus, newApiEstimateStub, newApiQueueStub, NewApiError, pollNewApiTasks,
+  submitNewApiTask, takeNewApiRef, uploadNewApiRef, videoPluginKey, type NormalizedTask,
+} from './newapi-client.js'
 
 /** 队列契约：客户端依赖的字段以本文件的类型为准，队列改字段必须同步改这里 */
 export const H3_CONTRACT_SERVICE = 'h3-central'
@@ -121,6 +127,68 @@ export class H3JobsError extends Error {
   }
 }
 
+// ---- new-api 网关路径（NEWAPI_GATEWAY=1；playbook §3/§5.2/§7） ------------------
+
+/**
+ * new-api 路径的错误：继承 H3JobsError 保持调用方的 instanceof 与错误分流语义，
+ * 但瞬时集合更宽（§5.3/§6）：409 request_in_flight 也是「同一键重试」，不是终态。
+ */
+class NewApiH3Error extends H3JobsError {
+  override get transient(): boolean {
+    return this.status === 0 || this.status === 409 || this.status === 429 || this.status >= 500
+  }
+}
+
+function rethrowAsH3(err: unknown): never {
+  if (err instanceof NewApiError) throw new NewApiH3Error(err.status, err.code, err.message)
+  throw err
+}
+
+/** 归一化任务对象 → H3Job（追踪器/写回逻辑无感知协议差异） */
+function normalizedToH3Job(task: NormalizedTask): H3Job {
+  return {
+    id: task.id,
+    status: task.status,
+    queue: task.queue,
+    progress: task.progress,
+    estimate: task.estimate,
+    estimated_finish_seconds: task.estimated_finish_seconds,
+    cancel_requested: task.cancel_requested,
+    // 网关产物描述符不带像素/字节数/时长；消费方只用 index/url/content_type
+    outputs: task.outputs?.map(o => ({ index: o.index, url: o.url, content_type: o.content_type, width: 0, height: 0, bytes: 0 })),
+    outputs_deleted: task.outputs_deleted,
+    error: task.error ?? null,
+  }
+}
+
+/**
+ * 视频任务体 → 网关提交负载：标量进 payload JSON（mid_frame 的时间进 payload.mid_frame_time），
+ * 首/中/尾帧与参考图句柄转 multipart 文件部件（first_frame/last_frame 顺序即语义，§4.1.6）。
+ */
+function buildNewApiVideoSubmit(body: H3JobRequest): { payload: Record<string, unknown>; files: NewApiFilePart[] } {
+  const { first_frame, mid_frame, last_frame, reference_images, ...scalars } = body
+  const payload: Record<string, unknown> = { ...scalars }
+  if (mid_frame) payload.mid_frame_time = mid_frame.time_seconds
+  const files: NewApiFilePart[] = []
+  for (const ref of reference_images ?? []) {
+    const part = takeNewApiRef(ref, 'reference_image')
+    if (part) files.push(part)
+  }
+  if (first_frame) {
+    const part = takeNewApiRef(first_frame, 'first_frame')
+    if (part) files.push(part)
+  }
+  if (mid_frame?.file) {
+    const part = takeNewApiRef(mid_frame.file, 'mid_frame')
+    if (part) files.push(part)
+  }
+  if (last_frame) {
+    const part = takeNewApiRef(last_frame, 'last_frame')
+    if (part) files.push(part)
+  }
+  return { payload, files }
+}
+
 /** 队列公平调度与任务/文件归属用的客户端身份（契约沿用 qwen 队列的头名） */
 const H3_CLIENT_ID = 'huobao'
 
@@ -186,8 +254,10 @@ const verifiedBases = new Set<string>()
 /**
  * 契约版本核对：service 与 version 不符即抛终态错误（任务失败，不降级）；
  * 网络/5xx 抛可重试的 H3JobsError，由调用方按暂时性故障处理。
+ * new-api 路径没有 h3-central 契约可核对（协议不同）：直接通过，提交本身会暴露网关问题。
  */
-export async function assertH3Contract(config: AIConfig): Promise<void> {
+export async function assertH3Contract(config: AIConfig, opts: BackendOpts = {}): Promise<void> {
+  if (backendOf(opts) === NEWAPI_BACKEND) return
   const base = baseOf(config)
   if (verifiedBases.has(base)) return
   const resp = await request(config, '/healthz', { timeoutMs: 15_000 })
@@ -205,7 +275,7 @@ const fileIdCache = new Map<string, string>()
 
 /** 服务端回收了未被引用的文件（422 unknown file）：按 file id 清掉缓存，下一次提交重新上传 */
 export function evictH3FileIds(ids: readonly string[]): number {
-  let removed = 0
+  let removed = evictNewApiRefs(ids)   // new-api 句柄与 central file id 同列清除
   if (!ids.length) return removed
   const drop = new Set(ids)
   for (const [key, value] of fileIdCache) {
@@ -216,8 +286,12 @@ export function evictH3FileIds(ids: readonly string[]): number {
   return removed
 }
 
-/** 上传一张图片（data URL / http(s)），返回服务端 file id */
-export async function uploadH3File(config: AIConfig, source: string): Promise<string> {
+/**
+ * 上传一张图片（data URL / http(s)），返回服务端 file id。
+ * new-api 路径：网关没有文件库（§6），字节注册为随任务提交的句柄，submit 时 multipart 上行。
+ */
+export async function uploadH3File(config: AIConfig, source: string, opts: BackendOpts = {}): Promise<string> {
+  if (backendOf(opts) === NEWAPI_BACKEND) return uploadNewApiRef(source)
   let bytes: Buffer
   let mime = 'image/png'
   const dataUrl = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(source)
@@ -258,7 +332,37 @@ export function h3RequestFileIds(body: H3JobRequest): string[] {
   ].filter((id): id is string => !!id)
 }
 
-export async function createH3Job(config: AIConfig, body: H3JobRequest, idempotencyKey: string): Promise<H3Job> {
+export async function createH3Job(
+  config: AIConfig,
+  body: H3JobRequest,
+  idempotencyKey: string,
+  opts: BackendOpts = {},
+): Promise<H3Job> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // Idempotency-Key + 台账由调用方保证（generation.ts 提交前已落盘 request/key/backend）；
+    // 丢回包时 submitNewApiTask 先按键找回，找回不到才抛瞬时错误由调用方同键重发（§5.3）。
+    const { payload, files } = buildNewApiVideoSubmit(body)
+    let result: NewApiSubmitResult
+    try {
+      result = await submitNewApiTask({
+        pluginKey: videoPluginKey(),
+        payload,
+        files: files.length ? files : undefined,
+        idempotencyKey,
+      })
+    } catch (err) {
+      rethrowAsH3(err)
+    }
+    return {
+      id: result.task_id,
+      status: mapHostStatus(result.status),
+      queue: null,
+      progress: null,
+      estimate: null,
+      estimated_finish_seconds: null,
+      cancel_requested: false,
+    }
+  }
   const resp = await request(config, '/v1/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
@@ -268,29 +372,76 @@ export async function createH3Job(config: AIConfig, body: H3JobRequest, idempote
   return (await resp.json()) as H3Job
 }
 
-export async function listH3Jobs(config: AIConfig, ids: string[]): Promise<H3Job[]> {
+export async function listH3Jobs(config: AIConfig, ids: string[], opts: BackendOpts = {}): Promise<H3Job[]> {
   if (!ids.length) return []
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // 宿主没有批量任务端点：逐个 GET，瞬时错误中断整批（调用方下一轮重试），真 404 丢弃
+    try {
+      const polled = await pollNewApiTasks(ids)
+      return [...polled.values()].map(normalizedToH3Job)
+    } catch (err) {
+      rethrowAsH3(err)
+    }
+  }
   const resp = await request(config, `/v1/jobs?ids=${encodeURIComponent(ids.join(','))}`)
   const parsed = (await resp.json()) as { data?: H3Job[] }
   return parsed.data ?? []
 }
 
-export async function cancelH3Job(config: AIConfig, id: string): Promise<H3Job> {
+export async function cancelH3Job(config: AIConfig, id: string, opts: BackendOpts = {}): Promise<H3Job> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // fork 宿主端点（§5.1）：2xx 不是本地终态——cancel_requested 置位让追踪器等轮询收敛，
+    // 而不是重复取消；宿主给出终态时才算 done。
+    try {
+      const result = await cancelNewApiTask(id)
+      return {
+        id: result.task_id,
+        status: result.status,
+        queue: null,
+        progress: null,
+        estimate: null,
+        estimated_finish_seconds: null,
+        cancel_requested: !cancelIsDone(result),
+        error: result.fail_reason ? { code: 'gateway', message: result.fail_reason } : null,
+      }
+    } catch (err) {
+      rethrowAsH3(err)
+    }
+  }
   const resp = await request(config, `/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
   return (await resp.json()) as H3Job
 }
 
-export async function deleteH3Job(config: AIConfig, id: string): Promise<void> {
+export async function deleteH3Job(config: AIConfig, id: string, opts: BackendOpts = {}): Promise<void> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // §6：网关没有 fetch-and-delete（产物 72h 硬保护）；「丢弃」= 尽最大努力取消远端工作
+    await cancelNewApiTask(id).catch(() => undefined)
+    return
+  }
   await request(config, `/v1/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 /** 取回输出视频字节（必须先落盘再标完成：服务端在全部取回后立即删除文件） */
-export async function downloadH3Output(config: AIConfig, jobId: string, index: number): Promise<Buffer> {
+export async function downloadH3Output(config: AIConfig, jobId: string, index: number, opts: BackendOpts = {}): Promise<Buffer> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // §4.2：客户端一律经宿主代理下载（/artifacts/{key}/content）；签名 URL 不出宿主
+    try {
+      const artifacts = await listNewApiArtifacts(jobId)
+      const artifact = artifacts[index]
+      if (!artifact) throw new NewApiError(410, 'output_gone', `new-api 任务没有产物 #${index}: ${jobId}`)
+      const { bytes } = await downloadNewApiArtifact(jobId, artifact.key)
+      return bytes
+    } catch (err) {
+      rethrowAsH3(err)
+    }
+  }
   const resp = await request(config, `/v1/jobs/${encodeURIComponent(jobId)}/outputs/${index}`, { timeoutMs: 300_000 })
   return Buffer.from(await resp.arrayBuffer())
 }
 
-export async function getH3Queue(config: AIConfig): Promise<H3QueueOverview> {
+export async function getH3Queue(config: AIConfig, opts: BackendOpts = {}): Promise<H3QueueOverview> {
+  // 网关的 worker 是渠道内务，客户端没有队列概览（§6）：报一个合法的空形态
+  if (backendOf(opts) === NEWAPI_BACKEND) return newApiQueueStub() as H3QueueOverview
   const resp = await request(config, '/v1/queue', { timeoutMs: 15_000 })
   return (await resp.json()) as H3QueueOverview
 }
@@ -298,7 +449,10 @@ export async function getH3Queue(config: AIConfig): Promise<H3QueueOverview> {
 export async function getH3Estimate(
   config: AIConfig,
   params: { mode: H3JobMode; durationSeconds: number; width: number; height: number; references: number },
+  opts: BackendOpts = {},
 ): Promise<H3EstimateResult> {
+  // 网关不给客户端提交前估计：保守默认值（basis=gateway-default），真实 ETA 走 query 路由
+  if (backendOf(opts) === NEWAPI_BACKEND) return newApiEstimateStub('video') as H3EstimateResult
   const query = new URLSearchParams({
     mode: params.mode,
     duration_seconds: String(params.durationSeconds),

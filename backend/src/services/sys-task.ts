@@ -4,8 +4,9 @@
  * 状态：queued（远端排队中）| processing（远端运行中或其它 provider 生成中）| completed | failed | cancelled。
  * remote_state（TEXT JSON）保存任务队列（图片 qwen-jobs / 视频 h3-jobs）任务的最近一次快照，另外保留内部键：
  *   request（提交用的请求体，先落盘再调远端，重启后按同一幂等键原样重发）、
- *   config_id（追踪器据此找回 baseUrl/凭据）、idempotency_key。
- * 这三个内部键只存库，不出 API。
+ *   config_id（追踪器据此找回 baseUrl/凭据）、idempotency_key、
+ *   backend（台账执行面 new-api/central，恢复与轮询据此路由，§5.2/§10.3）。
+ * 这些内部键只存库，不出 API。
  */
 import { randomUUID } from 'node:crypto'
 import { and, eq, inArray } from 'drizzle-orm'
@@ -15,6 +16,7 @@ import { toSnakeCase } from '../utils/transform.js'
 import { logTaskWarn } from '../utils/task-logger.js'
 import type { QwenJob, QwenJobRequest } from './adapters/qwen-jobs-client.js'
 import type { H3JobRequest } from './adapters/h3-jobs-client.js'
+import type { BackendKind } from './adapters/newapi-client.js'
 import { toUnixSeconds } from './media-time.js'
 import { parseTextTaskParams } from './text-task.js'
 
@@ -63,6 +65,12 @@ export interface RemoteState {
   request?: QwenJobRequest | H3JobRequest
   config_id?: number
   idempotency_key?: string
+  /**
+   * 台账 backend（§5.2/§10.3）：本任务首次提交时落盘的执行面（new-api 网关或 central）。
+   * 恢复/轮询/取消/取件永远按记录的 backend 执行——包括已停派单的一侧；未记录 = 网关时代之前
+   * 的行，按 central 处理。提交前随 request/idempotency_key 一起落盘。
+   */
+  backend?: BackendKind
   remote_status?: string
   queue?: RemoteJobLike['queue']
   progress?: RemoteJobLike['progress']
@@ -170,7 +178,8 @@ export function queueIdempotencyKey(taskId: number): string {
 /** API 输出：snake_case + remote_state 已解析（剥掉内部键）+ cancellable */
 export function serializeTask(row: SysTaskRow): Record<string, any> {
   const {
-    request: _request, config_id: _configId, idempotency_key: _key, cancel_pending: cancelPending, ...visible
+    request: _request, config_id: _configId, idempotency_key: _key, backend: _backend,
+    cancel_pending: cancelPending, ...visible
   } = parseRemoteState(row.remoteState)
   // 本地已请求取消：对前端就是“取消中”，与服务端自己的 cancel_requested 同一个字段
   if (cancelPending) visible.cancel_requested = true
