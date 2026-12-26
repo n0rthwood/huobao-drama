@@ -21,6 +21,7 @@ import {
   listQwenJobs,
   type QwenJob,
 } from './adapters/qwen-jobs-client.js'
+import { CENTRAL_BACKEND, resolveBackend, type BackendKind } from './adapters/newapi-client.js'
 import { completeImageTaskFromBytes, failTask, resumeQwenJobsTask } from './generation.js'
 import {
   isActiveTaskStatus,
@@ -72,9 +73,9 @@ async function configForTask(row: SysTaskRow, cache: Map<number, AIConfig | null
  * 非暂时性失败（404/鉴权/请求被拒）补救不了，本地直接作废让任务进入终态；
  * 远端记录彻底消失的情况由 handleMissing 兜底。
  */
-async function cancelRemoteJob(row: SysTaskRow, config: AIConfig, jobId: string): Promise<void> {
+async function cancelRemoteJob(row: SysTaskRow, config: AIConfig, jobId: string, backend: BackendKind): Promise<void> {
   try {
-    const job = await cancelQwenJob(config, jobId)
+    const job = await cancelQwenJob(config, jobId, {backend})
     const done = job.status === 'cancelled' || job.status === 'failed' || job.status === 'succeeded'
     await patchTaskRemoteState(
       row.id,
@@ -96,15 +97,24 @@ async function cancelRemoteJob(row: SysTaskRow, config: AIConfig, jobId: string)
   await patchTaskRemoteState(row.id, { cancel_pending: false }, { status: 'cancelled' })
 }
 
-async function applyJob(row: SysTaskRow, config: AIConfig, job: QwenJob): Promise<void> {
+async function applyJob(row: SysTaskRow, config: AIConfig, job: QwenJob, backend: BackendKind): Promise<void> {
   missingTicks.delete(row.id)
 
   // 本地已请求取消：绝不取件、绝不写回；远端还活着就继续推进取消
-  if (parseRemoteState(row.remoteState).cancel_pending) {
+  const state = parseRemoteState(row.remoteState)
+  if (state.cancel_pending) {
     if (job.status === 'queued' || job.status === 'running') {
-      // 服务端已经收下取消请求（运行中的任务按它自己的规则收尾）：等它变终态即可
-      if (job.cancel_requested) await patchTaskRemoteState(row.id, remoteSnapshot(job))
-      else await cancelRemoteJob(row, config, job.id)
+      // 服务端已经收下取消请求（运行中的任务按它自己的规则收尾）：等它变终态即可。
+      // new-api 归一化对象不带 cancel_requested（宿主视图不投影它）：上一轮取消成功
+      // 落盘的 state.cancel_requested 同样作为「不再重复取消」的依据（worker cancel 幂等，
+      // 但没必要每拍重发）。
+      if (job.cancel_requested || state.cancel_requested) {
+        // cancel_requested 显式保留 true：remoteSnapshot 会把它重置成 job 里的 false
+        //（new-api 归一化对象不带这个字段），重置后下一拍就会重复取消
+        await patchTaskRemoteState(row.id, { ...remoteSnapshot(job), cancel_requested: true })
+      } else {
+        await cancelRemoteJob(row, config, job.id, backend)
+      }
       return
     }
     await patchTaskRemoteState(row.id, { ...remoteSnapshot(job), cancel_pending: false }, { status: 'cancelled' })
@@ -115,7 +125,7 @@ async function applyJob(row: SysTaskRow, config: AIConfig, job: QwenJob): Promis
   if (job.status === 'succeeded') {
     // 取件即删：必须先把字节落盘，再标完成
     try {
-      const { bytes, contentType } = await downloadQwenOutput(config, job.id, job.outputs?.[0]?.index ?? 0)
+      const { bytes, contentType } = await downloadQwenOutput(config, job.id, job.outputs?.[0]?.index ?? 0, {backend})
       await patchTaskRemoteState(row.id, remoteSnapshot(job), { resultUrl: `qwen-jobs:${job.id}/0` })
       const [fresh] = await db.select().from(schema.sysTask).where(eq(schema.sysTask.id, row.id))
       // 下载期间被取消（状态已终结，或取消意图已落盘但远端还没确认）：不落盘、不写回
@@ -170,7 +180,7 @@ async function tick(): Promise<void> {
     const rows = await listTrackedQwenJobsTasks()
     if (!rows.length) return
     const cache = new Map<number, AIConfig | null>()
-    const groups = new Map<string, { config: AIConfig; rows: SysTaskRow[] }>()
+    const groups = new Map<string, { config: AIConfig; backend: BackendKind; rows: SysTaskRow[] }>()
 
     for (const row of rows) {
       const config = await configForTask(row, cache)
@@ -180,13 +190,16 @@ async function tick(): Promise<void> {
         if (!row.taskId) await failTask(row.id, '图片服务配置不存在或已停用，任务无法提交，请检查配置后重试')
         continue
       }
-      const key = `${config.baseUrl}|${config.apiKey}`
-      const group = groups.get(key) ?? { config, rows: [] }
+      // 台账 backend（§5.2/§10.3）：本任务按提交时落盘的 backend 轮询/取件/取消；
+      // 未落盘的行只可能来自 central 时代。
+      const backend = resolveBackend(parseRemoteState(row.remoteState), CENTRAL_BACKEND)
+      const key = `${config.baseUrl}|${config.apiKey}|${backend}`
+      const group = groups.get(key) ?? { config, backend, rows: [] }
       group.rows.push(row)
       groups.set(key, group)
     }
 
-    for (const { config, rows: groupRows } of groups.values()) {
+    for (const { config, backend, rows: groupRows } of groups.values()) {
       // 没有远端 id 的行：请求体已落盘的原样重发，连请求体都没有的（上传途中重启）
       // 回到完整提交路径。都用同一个幂等键，服务端不会重复出图。
       // 上传可能很慢，所以不阻塞本拍的轮询；重入由 generation 的在途集合挡住。
@@ -197,7 +210,7 @@ async function tick(): Promise<void> {
         const chunk = tracked.slice(i, i + QWEN_JOBS_IDS_CHUNK)
         let jobs: QwenJob[]
         try {
-          jobs = await listQwenJobs(config, chunk.map(row => row.taskId as string))
+          jobs = await listQwenJobs(config, chunk.map(row => row.taskId as string), {backend})
         } catch (err) {
           // 网络/5xx：任务保持活跃，下一轮重试
           logTaskWarn('ImageTask', 'qwen-jobs poll retry', {
@@ -213,7 +226,7 @@ async function tick(): Promise<void> {
             await handleMissing(row)
             continue
           }
-          await applyJob(row, config, job)
+          await applyJob(row, config, job, backend)
         }
       }
     }
@@ -250,8 +263,10 @@ export async function cancelImageTask(taskId: number): Promise<SysTaskRow> {
   } else {
     const config = await configForTask(row, new Map<number, AIConfig | null>())
     if (!config) throw new Error('图片服务配置不存在，无法取消')
+    // 台账 backend：取消按提交时落盘的 backend 执行（§10.3 双后端读保留）
+    const backend = resolveBackend(parseRemoteState(row.remoteState), CENTRAL_BACKEND)
     await patchTaskRemoteState(taskId, { cancel_pending: true })
-    await cancelRemoteJob(row, config, row.taskId)
+    await cancelRemoteJob(row, config, row.taskId, backend)
   }
   logTaskWarn('ImageTask', 'qwen-jobs cancel', { id: taskId, jobId: row.taskId })
   const [updated] = await db.select().from(schema.sysTask).where(eq(schema.sysTask.id, taskId))
@@ -263,7 +278,9 @@ export async function discardRemoteJob(row: SysTaskRow): Promise<void> {
   if (!isQwenJobsTask(row.provider) || !row.taskId) return
   const config = await configForTask(row, new Map<number, AIConfig | null>())
   if (!config) return
-  await deleteQwenJob(config, row.taskId).catch(err => {
+  // 台账 backend（§10.3）：new-api 路径下「删除」= 尽最大努力取消（网关没有 fetch-and-delete）
+  const backend = resolveBackend(parseRemoteState(row.remoteState), CENTRAL_BACKEND)
+  await deleteQwenJob(config, row.taskId, {backend}).catch(err => {
     logTaskWarn('ImageTask', 'qwen-jobs delete failed', { id: row.id, error: err instanceof Error ? err.message : String(err) })
   })
 }
