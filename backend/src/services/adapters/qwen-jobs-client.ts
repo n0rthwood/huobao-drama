@@ -417,10 +417,14 @@ export async function createQwenJob(
     // Idempotency-Key + 台账由调用方保证（generation.ts 提交前已落盘 request/key/backend）；
     // 丢回包时 submitNewApiTask 先按键找回，找回不到才抛瞬时错误由调用方同键重发（§5.3）。
     const { payload, files } = buildNewApiImageSubmit(body)
+    // 网关宿主要求 payload.model（issue #136）：central 路径靠 base_url 路由，
+    // buildImageJobBody 只对 H3 / QWEN_QUEUE_MODELS 命中时带 model；网关分支
+    // 缺省时注入配置的首项模型 id，插件键分发也按生效模型走。
+    if (!payload.model && config.model) payload.model = config.model
     let result: NewApiSubmitResult
     try {
       result = await submitNewApiTask({
-        pluginKey: imagePluginKeyFor(body.model),
+        pluginKey: imagePluginKeyFor(payload.model as string | undefined),
         payload,
         files: files.length ? files : undefined,
         idempotencyKey,
