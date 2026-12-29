@@ -413,6 +413,22 @@ test('image/video plugin keys dispatch by model family, not image/video', () => 
   assert.equal(result.calls[1].url, 'http://gateway.invalid/v1/tasks/joysort-qwen-image')
 })
 
+test('new-api submit injects config.model when the body omits it (issue #136)', () => {
+  const result = runInBackend(`
+    const cfg2 = { ...config, model: 'v100-qwen-image-2.1' }
+    route = () => new Response(JSON.stringify({ task_id: 't-model', status: 'QUEUED' }), { status: 200 })
+    await qwen.createQwenJob(cfg2, { mode: 'text_to_image', prompt: 'p', width: 1024, height: 1024 }, 'k-model', { backend: 'newapi' })
+    route = () => new Response(JSON.stringify({ task_id: 't-model2', status: 'QUEUED' }), { status: 200 })
+    await qwen.createQwenJob(cfg2, { mode: 'text_to_image', model: 'minimax-h3-image', prompt: 'p', width: 1024, height: 1024 }, 'k-model2', { backend: 'newapi' })
+  `)
+  assert.equal(result.fatal, undefined)
+  assert.equal(result.calls[0].url, 'http://gateway.invalid/v1/tasks/joysort-qwen-image')
+  assert.equal(result.calls[0].payload.model, 'v100-qwen-image-2.1')
+  // Explicit body model wins over the config default (and dispatches to h3).
+  assert.equal(result.calls[1].url, 'http://gateway.invalid/v1/tasks/joysort-h3-image')
+  assert.equal(result.calls[1].payload.model, 'minimax-h3-image')
+})
+
 test('gateway estimate/capacity/queue stubs keep callers working', () => {
   const result = runInBackend(`
     out.est = await qwen.getQwenEstimate(config, { mode: 'text_to_image', references: 0 }, { backend: 'newapi' })
