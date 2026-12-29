@@ -26,10 +26,13 @@ module.exports = {
         // NEWAPI_GATEWAY: '1',
         // NEWAPI_BASE_URL: 'http://172.30.3.164:8400',
         // NEWAPI_API_KEY: '<gateway key, from .env-like secret store>',
-        // 插件键与结构化状态路由须与网关部署/插件 manifest 一致（默认 image/video、
-        // /v1/tasks/query/{task_id}）：
-        // NEWAPI_IMAGE_PLUGIN: 'image',
-        // NEWAPI_VIDEO_PLUGIN: 'video',
+        // 插件键与结构化状态路由须与网关部署/插件 manifest 一致（默认按模型分发到
+        // joysort-*-image / joysort-h3-video，/v1/tasks/query/{task_id}）：
+        // NEWAPI_IMAGE_PLUGIN: '<global override; unset = 按模型分发>',
+        // NEWAPI_QWEN_IMAGE_PLUGIN: 'joysort-qwen-image',
+        // NEWAPI_H3_IMAGE_PLUGIN: 'joysort-h3-image',
+        // NEWAPI_SVG_PLUGIN: 'joysort-svg',
+        // NEWAPI_VIDEO_PLUGIN: 'joysort-h3-video',
         // NEWAPI_QUERY_PATH: '/v1/tasks/query/{task_id}',
       },
     },

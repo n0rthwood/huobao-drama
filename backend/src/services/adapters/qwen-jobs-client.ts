@@ -15,7 +15,7 @@ import type { AIConfig } from './types'
 import { promptMentionsReferences, renderReferencePrompt, usesImageTags } from '../asset-reference-prompt.js'
 import {
   backendOf, type BackendOpts, NEWAPI_BACKEND, type NewApiFilePart, type NewApiSubmitResult,
-  cancelIsDone, cancelNewApiTask, downloadNewApiArtifact, evictNewApiRefs, imagePluginKey,
+  cancelIsDone, cancelNewApiTask, downloadNewApiArtifact, evictNewApiRefs, imagePluginKeyFor,
   listNewApiArtifacts, mapHostStatus, newApiCapacityStub, newApiEstimateStub,
   NewApiError, pollNewApiTasks, submitNewApiTask, takeNewApiRef,
   uploadNewApiRef, type NormalizedTask,
@@ -420,7 +420,7 @@ export async function createQwenJob(
     let result: NewApiSubmitResult
     try {
       result = await submitNewApiTask({
-        pluginKey: imagePluginKey(),
+        pluginKey: imagePluginKeyFor(body.model),
         payload,
         files: files.length ? files : undefined,
         idempotencyKey,

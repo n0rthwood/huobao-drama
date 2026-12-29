@@ -88,7 +88,7 @@ test('new-api submit: Idempotency-Key + Bearer + multipart reference parts', () 
     estimated_finish_seconds: null, cancel_requested: false,
   })
   const call = result.calls.find(c => c.method === 'POST')
-  assert.equal(call.url, 'http://gateway.invalid/v1/tasks/image')
+  assert.equal(call.url, 'http://gateway.invalid/v1/tasks/joysort-qwen-image')
   assert.equal(call['idempotency-key'], 'huobao-sys_task-1-key')
   assert.equal(call.authorization, 'Bearer sk-test')
   assert.equal(call.body_kind, 'multipart', 'submit with references must be multipart')
@@ -126,7 +126,7 @@ test('h3 submit carries first/last frame parts and mid_frame time', () => {
   assert.equal(result.fatal, undefined)
   assert.equal(result.job.id, 'v-7')
   const call = result.calls.find(c => c.method === 'POST')
-  assert.equal(call.url, 'http://gateway.invalid/v1/tasks/video')
+  assert.equal(call.url, 'http://gateway.invalid/v1/tasks/joysort-h3-video')
   assert.equal(call['idempotency-key'], 'v-key')
   assert.equal(call.payload.mode, 'firstlast')
   assert.equal(call.payload.model, 'minimax-h3-int8')
@@ -342,7 +342,7 @@ test('explicit central backend keeps the legacy protocol; flag decides the defau
     out.job = await qwen.createQwenJob(config, { mode: 'text_to_image', prompt: 'p' }, 'k')
   `)
   assert.equal(on.fatal, undefined)
-  assert.equal(on.calls.find(c => c.method === 'POST').url, 'http://gateway.invalid/v1/tasks/image')
+  assert.equal(on.calls.find(c => c.method === 'POST').url, 'http://gateway.invalid/v1/tasks/joysort-qwen-image')
 })
 
 test('ledger helpers: recorded backend wins; unrecorded follows the fallback', () => {
@@ -381,6 +381,37 @@ test('unknown reference handle raises NewApiRefLostError (restart recovery)', ()
 })
 
 // ---- 网关级 stub（§6） ---------------------------------------------------------------------
+
+// ---- 插件键按模型分发（issue #134） ------------------------------------------------
+
+test('image/video plugin keys dispatch by model family, not image/video', () => {
+  const result = runInBackend(`
+    out.h3 = newapi.imagePluginKeyFor('minimax-h3-image')
+    out.v100h3 = newapi.imagePluginKeyFor('v100-h3-image')
+    out.qwen = newapi.imagePluginKeyFor('qwen-image-2.1')
+    out.qwenOmni = newapi.imagePluginKeyFor('qwen-image-2.1-omni-uncensored')
+    out.svg = newapi.imagePluginKeyFor('unlimited-svg')
+    out.undef = newapi.imagePluginKeyFor(undefined)
+    out.video = newapi.videoPluginKeyFor('minimax-h3-int8')
+    out.imageDefault = newapi.imagePluginKey()
+    out.videoDefault = newapi.videoPluginKey()
+    route = () => new Response(JSON.stringify({ task_id: 't-1', status: 'QUEUED' }), { status: 200 })
+    await qwen.createQwenJob(config, { mode: 'text_to_image', model: 'minimax-h3-image', prompt: 'p', width: 1024, height: 1024 }, 'k-h3', { backend: 'newapi' })
+    await qwen.createQwenJob(config, { mode: 'text_to_image', model: 'qwen-image-2.1', prompt: 'p', width: 1024, height: 1024 }, 'k-q', { backend: 'newapi' })
+  `)
+  assert.equal(result.fatal, undefined)
+  assert.equal(result.h3, 'joysort-h3-image')
+  assert.equal(result.v100h3, 'joysort-h3-image')
+  assert.equal(result.qwen, 'joysort-qwen-image')
+  assert.equal(result.qwenOmni, 'joysort-qwen-image')
+  assert.equal(result.svg, 'joysort-svg')
+  assert.equal(result.undef, 'joysort-qwen-image')
+  assert.equal(result.video, 'joysort-h3-video')
+  assert.equal(result.imageDefault, 'joysort-qwen-image')
+  assert.equal(result.videoDefault, 'joysort-h3-video')
+  assert.equal(result.calls[0].url, 'http://gateway.invalid/v1/tasks/joysort-h3-image')
+  assert.equal(result.calls[1].url, 'http://gateway.invalid/v1/tasks/joysort-qwen-image')
+})
 
 test('gateway estimate/capacity/queue stubs keep callers working', () => {
   const result = runInBackend(`

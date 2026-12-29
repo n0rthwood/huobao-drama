@@ -17,7 +17,7 @@ import {
   backendOf, type BackendOpts, NEWAPI_BACKEND, type NewApiFilePart, type NewApiSubmitResult,
   cancelIsDone, cancelNewApiTask, downloadNewApiArtifact, evictNewApiRefs, listNewApiArtifacts,
   mapHostStatus, newApiEstimateStub, newApiQueueStub, NewApiError, pollNewApiTasks,
-  submitNewApiTask, takeNewApiRef, uploadNewApiRef, videoPluginKey, type NormalizedTask,
+  submitNewApiTask, takeNewApiRef, uploadNewApiRef, videoPluginKeyFor, type NormalizedTask,
 } from './newapi-client.js'
 
 /** 队列契约：客户端依赖的字段以本文件的类型为准，队列改字段必须同步改这里 */
@@ -345,7 +345,7 @@ export async function createH3Job(
     let result: NewApiSubmitResult
     try {
       result = await submitNewApiTask({
-        pluginKey: videoPluginKey(),
+        pluginKey: videoPluginKeyFor(body.model),
         payload,
         files: files.length ? files : undefined,
         idempotencyKey,
