@@ -51,6 +51,9 @@ import {
   uploadH3File,
 } from './adapters/h3-jobs-client.js'
 import { buildH3Prompt } from './adapters/h3-prompt.js'
+import {
+  CENTRAL_BACKEND, NewApiRefLostError, resolveBackend, submitBackend, type BackendKind,
+} from './adapters/newapi-client.js'
 import { pickResolution } from './video-resolution.js'
 import {
   ACTIVE_TASK_STATUSES,
@@ -601,6 +604,8 @@ async function submitQwenJobsImage(record: SysTaskRecord, config: AIConfig, para
   }
   // 已落盘过请求的（重启恢复后走完整提交路径）沿用原键，否则新生成
   const idempotencyKey = parseRemoteState(record.remoteState).idempotency_key || queueIdempotencyKey(record.id)
+  // 台账 backend（§5.2/§10.3）：已落盘的按记录执行；全新提交按当前 flag（默认 central）
+  const backend = resolveBackend(parseRemoteState(record.remoteState), submitBackend())
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     const fileIds: string[] = []
@@ -610,7 +615,7 @@ async function submitQwenJobsImage(record: SysTaskRecord, config: AIConfig, para
     if (flux && refs.length > 1) {
       logTaskWarn('ImageTask', 'flux uses only the first reference image', { id: record.id, refs: refs.length })
     }
-    for (const ref of (flux ? refs.slice(0, 1) : refs)) fileIds.push(await uploadReferenceImage(config, ref))
+    for (const ref of (flux ? refs.slice(0, 1) : refs)) fileIds.push(await uploadReferenceImage(config, ref, {backend}))
 
     // Qwen：关键帧与画幅锁定任务按指定画幅 reference_to_image，其余角色/道具编辑走 image_edit
     //（不带画幅、跟随第 1 张参考图），提示词补 <imageN>；
@@ -634,7 +639,8 @@ async function submitQwenJobsImage(record: SysTaskRecord, config: AIConfig, para
       : { sys_task_id: String(record.id) }
     const row = await patchTaskRemoteState(
       record.id,
-      { request: body, config_id: config.id, idempotency_key: idempotencyKey },
+      // 台账先于提交落盘：request/key/backend 一起写（§5.2），丢回包后恢复按 backend 路由
+      { request: body, config_id: config.id, idempotency_key: idempotencyKey, backend },
       { status: 'queued' },
     )
     // 上传期间被取消：请求体已落盘但不提交，追踪器也只看活跃任务
@@ -643,7 +649,7 @@ async function submitQwenJobsImage(record: SysTaskRecord, config: AIConfig, para
       return
     }
     logTaskPayload('ImageTask', 'qwen-jobs request', { id: record.id, body })
-    const result = await sendQwenJob(record.id, config, body, idempotencyKey)
+    const result = await sendQwenJob(record.id, config, body, idempotencyKey, backend)
     // 服务端已回收参考文件：缓存已在 sendQwenJob 里清掉，重新上传后再提交一次
     if (result !== 'stale_refs') return
     logTaskWarn('ImageTask', 'qwen-jobs re-upload refs', { id: record.id, attempt })
@@ -664,11 +670,12 @@ async function sendQwenJob(
   config: AIConfig,
   body: QwenJobRequest,
   idempotencyKey: string,
+  backend: BackendKind = submitBackend(),
 ): Promise<SendResult> {
   try {
     const record = db.select().from(schema.sysTask).where(eq(schema.sysTask.id, id)).get()
     if (!record || !isActiveTaskStatus(record.status) || !await imageTaskEligible(record)) return 'failed'
-    const job = await createQwenJob(config, body, idempotencyKey)
+    const job = await createQwenJob(config, body, idempotencyKey, {backend})
     const row = await patchTaskRemoteState(id, remoteSnapshot(job), {
       taskId: job.id,
       status: mapRemoteStatus(job.status) ?? 'processing',
@@ -677,7 +684,7 @@ async function sendQwenJob(
     if (row && !isActiveTaskStatus(row.status)) {
       logTaskWarn('ImageTask', 'qwen-jobs cancel after local terminal', { id, jobId: job.id, status: row.status })
       await patchTaskRemoteState(id, { cancel_pending: true })
-      await cancelQwenJob(config, job.id).catch(err => {
+      await cancelQwenJob(config, job.id, {backend}).catch(err => {
         // 取消失败：cancel_pending 已落盘，追踪器会接着重试
         logTaskWarn('ImageTask', 'qwen-jobs cancel retry', { id, jobId: job.id, error: err instanceof Error ? err.message : String(err) })
       })
@@ -718,11 +725,20 @@ export async function resumeQwenJobsTask(row: SysTaskRecord, config: AIConfig): 
     if (!await imageTaskEligible(row)) return
     const state = parseRemoteState(row.remoteState)
     const idempotencyKey = state.idempotency_key || queueIdempotencyKey(row.id)
+    // 台账 backend（§5.2/§10.3）：已落盘的按记录恢复（含已停派单的一侧）；
+    // 未落盘 backend 的行只可能来自 central 时代。
+    const backend = resolveBackend(state, CENTRAL_BACKEND)
     if (state.request) {
-      logTaskProgress('ImageTask', 'qwen-jobs resubmit', { id: row.id, idempotencyKey })
-      const result = await sendQwenJob(row.id, config, state.request as QwenJobRequest, idempotencyKey)
-      if (result !== 'stale_refs') return
-      // 参考文件已被回收：回到完整提交路径重新上传
+      logTaskProgress('ImageTask', 'qwen-jobs resubmit', { id: row.id, idempotencyKey, backend })
+      try {
+        const result = await sendQwenJob(row.id, config, state.request as QwenJobRequest, idempotencyKey, backend)
+        if (result !== 'stale_refs') return
+        // 参考文件已被回收：回到完整提交路径重新上传
+      } catch (err) {
+        if (!(err instanceof NewApiRefLostError)) throw err
+        // 重启后 new-api 句柄缓存丢失：回到完整提交路径从原始参考图重新上传
+        logTaskWarn('ImageTask', 'qwen-jobs refs lost after restart, full resubmit', { id: row.id })
+      }
     }
     logTaskProgress('ImageTask', 'qwen-jobs resume submit', { id: row.id, idempotencyKey })
     await submitQwenJobsImage(row, config, parseTaskParams(row.params))
@@ -824,15 +840,15 @@ async function planH3Job(
 }
 
 /** 上传形态里的全部图片（同内容命中 file id 缓存），组装最终请求体 */
-async function uploadH3Plan(config: AIConfig, plan: H3Plan, sysTaskId: number): Promise<H3JobRequest> {
+async function uploadH3Plan(config: AIConfig, plan: H3Plan, sysTaskId: number, backend: BackendKind): Promise<H3JobRequest> {
   const body: H3JobRequest = { ...plan.body, metadata: { sys_task_id: sysTaskId } }
   if (plan.refs.length) {
     body.reference_images = []
-    for (const ref of plan.refs) body.reference_images.push(await uploadH3File(config, ref))
+    for (const ref of plan.refs) body.reference_images.push(await uploadH3File(config, ref, {backend}))
   }
-  if (plan.first) body.first_frame = await uploadH3File(config, plan.first)
-  if (plan.mid) body.mid_frame = { file: await uploadH3File(config, plan.mid.source), time_seconds: plan.mid.time }
-  if (plan.last) body.last_frame = await uploadH3File(config, plan.last)
+  if (plan.first) body.first_frame = await uploadH3File(config, plan.first, {backend})
+  if (plan.mid) body.mid_frame = { file: await uploadH3File(config, plan.mid.source, {backend}), time_seconds: plan.mid.time }
+  if (plan.last) body.last_frame = await uploadH3File(config, plan.last, {backend})
   return body
 }
 
@@ -844,8 +860,10 @@ async function uploadH3Plan(config: AIConfig, plan: H3Plan, sysTaskId: number): 
 async function submitH3JobsVideo(record: SysTaskRecord, config: AIConfig, params: Record<string, any>) {
   const state = parseRemoteState(record.remoteState)
   const idempotencyKey = state.idempotency_key || queueIdempotencyKey(record.id)
+  // 台账 backend（§5.2/§10.3）：已落盘的按记录执行；全新提交按当前 flag（默认 central）
+  const backend = resolveBackend(state, submitBackend())
   try {
-    await assertH3Contract(config)
+    await assertH3Contract(config, {backend})
   } catch (err) {
     if (err instanceof H3JobsError && err.transient) throw new H3JobsError(err.status, err.code, `视频队列不可达：${err.message}`)
     throw err
@@ -853,10 +871,11 @@ async function submitH3JobsVideo(record: SysTaskRecord, config: AIConfig, params
   const plan = await planH3Job(record, config, params, (state.request as H3JobRequest | undefined)?.prompt)
   let lastError = ''
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const body = await uploadH3Plan(config, plan, record.id)
+    const body = await uploadH3Plan(config, plan, record.id, backend)
     const row = await patchTaskRemoteState(
       record.id,
-      { request: body, config_id: config.id, idempotency_key: idempotencyKey },
+      // 台账先于提交落盘：request/key/backend 一起写（§5.2），丢回包后恢复按 backend 路由
+      { request: body, config_id: config.id, idempotency_key: idempotencyKey, backend },
       { status: 'queued' },
     )
     // 扩写/上传期间被取消：请求体已落盘但不提交，追踪器也只看活跃任务
@@ -865,7 +884,7 @@ async function submitH3JobsVideo(record: SysTaskRecord, config: AIConfig, params
       return
     }
     logTaskPayload('VideoTask', 'h3-jobs request', { id: record.id, body })
-    const result = await sendH3Job(record.id, config, body, idempotencyKey)
+    const result = await sendH3Job(record.id, config, body, idempotencyKey, backend)
     if (typeof result !== 'object') return
     lastError = result.error
     logTaskWarn('VideoTask', 'h3-jobs re-upload files', { id: record.id, attempt, error: lastError })
@@ -884,11 +903,12 @@ async function sendH3Job(
   config: AIConfig,
   body: H3JobRequest,
   idempotencyKey: string,
+  backend: BackendKind = submitBackend(),
 ): Promise<'submitted' | 'retry_later' | 'failed' | { error: string }> {
   try {
     const record = db.select().from(schema.sysTask).where(eq(schema.sysTask.id, id)).get()
     if (!record || !isActiveTaskStatus(record.status)) return 'failed'
-    const job = await createH3Job(config, body, idempotencyKey)
+    const job = await createH3Job(config, body, idempotencyKey, {backend})
     const row = await patchTaskRemoteState(id, remoteSnapshot(job), {
       taskId: job.id,
       status: mapRemoteStatus(job.status) ?? 'processing',
@@ -897,7 +917,7 @@ async function sendH3Job(
     if (row && !isActiveTaskStatus(row.status)) {
       logTaskWarn('VideoTask', 'h3-jobs cancel after local terminal', { id, jobId: job.id, status: row.status })
       await patchTaskRemoteState(id, { cancel_pending: true })
-      await cancelH3Job(config, job.id).catch(err => {
+      await cancelH3Job(config, job.id, {backend}).catch(err => {
         // 取消失败：cancel_pending 已落盘，追踪器会接着重试
         logTaskWarn('VideoTask', 'h3-jobs cancel retry', { id, jobId: job.id, error: err instanceof Error ? err.message : String(err) })
       })
@@ -936,11 +956,20 @@ export async function resumeH3JobsTask(row: SysTaskRecord, config: AIConfig): Pr
   try {
     const state = parseRemoteState(row.remoteState)
     const idempotencyKey = state.idempotency_key || queueIdempotencyKey(row.id)
+    // 台账 backend（§5.2/§10.3）：已落盘的按记录恢复（含已停派单的一侧）；
+    // 未落盘 backend 的行只可能来自 central 时代。
+    const backend = resolveBackend(state, CENTRAL_BACKEND)
     if (state.request) {
-      logTaskProgress('VideoTask', 'h3-jobs resubmit', { id: row.id, idempotencyKey })
-      const result = await sendH3Job(row.id, config, state.request as H3JobRequest, idempotencyKey)
-      if (typeof result !== 'object') return
-      // 图片已被回收：回到完整提交路径重新上传（沿用已扩写的提示词）
+      logTaskProgress('VideoTask', 'h3-jobs resubmit', { id: row.id, idempotencyKey, backend })
+      try {
+        const result = await sendH3Job(row.id, config, state.request as H3JobRequest, idempotencyKey, backend)
+        if (typeof result !== 'object') return
+        // 图片已被回收：回到完整提交路径重新上传（沿用已扩写的提示词）
+      } catch (err) {
+        if (!(err instanceof NewApiRefLostError)) throw err
+        // 重启后 new-api 句柄缓存丢失：回到完整提交路径从原始图片重新上传
+        logTaskWarn('VideoTask', 'h3-jobs refs lost after restart, full resubmit', { id: row.id })
+      }
     }
     logTaskProgress('VideoTask', 'h3-jobs resume submit', { id: row.id, idempotencyKey })
     await submitH3JobsVideo(row, config, parseTaskParams(row.params))

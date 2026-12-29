@@ -13,6 +13,13 @@
 import { createHash } from 'node:crypto'
 import type { AIConfig } from './types'
 import { promptMentionsReferences, renderReferencePrompt, usesImageTags } from '../asset-reference-prompt.js'
+import {
+  backendOf, type BackendOpts, NEWAPI_BACKEND, type NewApiFilePart, type NewApiSubmitResult,
+  cancelIsDone, cancelNewApiTask, downloadNewApiArtifact, evictNewApiRefs, imagePluginKeyFor,
+  listNewApiArtifacts, mapHostStatus, newApiCapacityStub, newApiEstimateStub,
+  NewApiError, pollNewApiTasks, submitNewApiTask, takeNewApiRef,
+  uploadNewApiRef, type NormalizedTask,
+} from './newapi-client.js'
 
 /** 单任务参考图上限（与服务端 16 张上限相比更保守，沿用火宝既有规则） */
 export const QWEN_MAX_REFS = 9
@@ -84,7 +91,8 @@ export interface QwenJobEstimate {
 export interface QwenJob {
   id: string
   status: QwenJobStatus
-  mode: QwenJobMode
+  /** central 协议的任务模式；new-api 归一化对象没有这个字段（宿主视图不投影它） */
+  mode?: QwenJobMode
   queue: QwenJobQueueInfo | null
   progress: QwenJobProgress | null
   estimate: QwenJobEstimate | null
@@ -128,6 +136,51 @@ export class QwenJobsError extends Error {
   get transient(): boolean {
     return this.status === 0 || this.status === 429 || this.status >= 500
   }
+}
+
+// ---- new-api 网关路径（NEWAPI_GATEWAY=1；playbook §3/§5.2/§7） ------------------
+
+/**
+ * new-api 路径的错误：继承 QwenJobsError 保持调用方的 instanceof 与错误分流语义，
+ * 但瞬时集合更宽（§5.3/§6）：409 request_in_flight 也是「同一键重试」，不是终态。
+ */
+class NewApiQwenError extends QwenJobsError {
+  override get transient(): boolean {
+    return this.status === 0 || this.status === 409 || this.status === 429 || this.status >= 500
+  }
+}
+
+function rethrowAsQwen(err: unknown): never {
+  if (err instanceof NewApiError) throw new NewApiQwenError(err.status, err.code, err.message)
+  throw err
+}
+
+/** 归一化任务对象 → QwenJob（追踪器/写回逻辑无感知协议差异） */
+function normalizedToQwenJob(task: NormalizedTask): QwenJob {
+  return {
+    id: task.id,
+    status: task.status,
+    queue: task.queue,
+    progress: task.progress,
+    estimate: task.estimate,
+    estimated_finish_seconds: task.estimated_finish_seconds,
+    cancel_requested: task.cancel_requested,
+    // 网关产物描述符不带像素/字节数；消费方只用 index/url/content_type
+    outputs: task.outputs?.map(o => ({ index: o.index, url: o.url, content_type: o.content_type, width: 0, height: 0, bytes: 0 })),
+    outputs_deleted: task.outputs_deleted,
+    error: task.error ?? null,
+  }
+}
+
+/** 图片任务体 → 网关提交负载：标量进 payload JSON，参考图句柄转 multipart 文件部件 */
+function buildNewApiImageSubmit(body: QwenJobRequest): { payload: Record<string, unknown>; files: NewApiFilePart[] } {
+  const { reference_images, ...scalars } = body
+  const files: NewApiFilePart[] = []
+  for (const ref of reference_images ?? []) {
+    const part = takeNewApiRef(ref, 'reference_image')
+    if (part) files.push(part)
+  }
+  return { payload: { ...scalars }, files }
 }
 
 /** qwen-jobs 公平调度与任务/文件归属用的客户端身份，由应用自己声明（网关不再写入） */
@@ -301,7 +354,7 @@ const fileIdCache = new Map<string, string>()
  * 下一次提交会重新上传（同内容会拿回同一个 id，只是多一次上传）。
  */
 export function evictQwenFileIds(ids: readonly string[]): number {
-  let removed = 0
+  let removed = evictNewApiRefs(ids)   // new-api 句柄与 central file id 同列清除
   if (!ids.length) return removed
   const drop = new Set(ids)
   for (const [key, value] of fileIdCache) {
@@ -320,8 +373,12 @@ function decodeSource(source: string): { bytes: Buffer; mime: string } {
   return { bytes, mime }
 }
 
-/** 上传一张参考图（data URL / http(s)），返回服务端 file id */
-export async function uploadReferenceImage(config: AIConfig, source: string): Promise<string> {
+/**
+ * 上传一张参考图（data URL / http(s)），返回服务端 file id。
+ * new-api 路径：网关没有文件库（§6），字节注册为随任务提交的句柄，submit 时 multipart 上行。
+ */
+export async function uploadReferenceImage(config: AIConfig, source: string, opts: BackendOpts = {}): Promise<string> {
+  if (backendOf(opts) === NEWAPI_BACKEND) return uploadNewApiRef(source)
   let bytes: Buffer
   let mime = 'image/png'
   if (source.startsWith('data:')) {
@@ -350,7 +407,38 @@ export async function uploadReferenceImage(config: AIConfig, source: string): Pr
   return uploaded.id
 }
 
-export async function createQwenJob(config: AIConfig, body: QwenJobRequest, idempotencyKey: string): Promise<QwenJob> {
+export async function createQwenJob(
+  config: AIConfig,
+  body: QwenJobRequest,
+  idempotencyKey: string,
+  opts: BackendOpts = {},
+): Promise<QwenJob> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // Idempotency-Key + 台账由调用方保证（generation.ts 提交前已落盘 request/key/backend）；
+    // 丢回包时 submitNewApiTask 先按键找回，找回不到才抛瞬时错误由调用方同键重发（§5.3）。
+    const { payload, files } = buildNewApiImageSubmit(body)
+    let result: NewApiSubmitResult
+    try {
+      result = await submitNewApiTask({
+        pluginKey: imagePluginKeyFor(body.model),
+        payload,
+        files: files.length ? files : undefined,
+        idempotencyKey,
+      })
+    } catch (err) {
+      rethrowAsQwen(err)
+    }
+    return {
+      id: result.task_id,
+      status: mapHostStatus(result.status),
+      mode: body.mode,
+      queue: null,
+      progress: null,
+      estimate: null,
+      estimated_finish_seconds: null,
+      cancel_requested: false,
+    }
+  }
   const resp = await request(config, '/v1/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
@@ -360,19 +448,52 @@ export async function createQwenJob(config: AIConfig, body: QwenJobRequest, idem
   return (await resp.json()) as QwenJob
 }
 
-export async function listQwenJobs(config: AIConfig, ids: string[]): Promise<QwenJob[]> {
+export async function listQwenJobs(config: AIConfig, ids: string[], opts: BackendOpts = {}): Promise<QwenJob[]> {
   if (!ids.length) return []
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // 宿主没有批量任务端点：逐个 GET，瞬时错误中断整批（调用方下一轮重试），真 404 丢弃
+    try {
+      const polled = await pollNewApiTasks(ids)
+      return [...polled.values()].map(normalizedToQwenJob)
+    } catch (err) {
+      rethrowAsQwen(err)
+    }
+  }
   const resp = await request(config, `/v1/jobs?ids=${encodeURIComponent(ids.join(','))}`)
   const parsed = (await resp.json()) as { data?: QwenJob[] }
   return parsed.data ?? []
 }
 
-export async function cancelQwenJob(config: AIConfig, id: string): Promise<QwenJob> {
+export async function cancelQwenJob(config: AIConfig, id: string, opts: BackendOpts = {}): Promise<QwenJob> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // fork 宿主端点（§5.1）：2xx 不是本地终态——cancel_requested 置位让追踪器等轮询收敛，
+    // 而不是重复取消；宿主给出终态时才算 done。
+    try {
+      const result = await cancelNewApiTask(id)
+      return {
+        id: result.task_id,
+        status: result.status,
+        queue: null,
+        progress: null,
+        estimate: null,
+        estimated_finish_seconds: null,
+        cancel_requested: !cancelIsDone(result),
+        error: result.fail_reason ? { code: 'gateway', message: result.fail_reason } : null,
+      }
+    } catch (err) {
+      rethrowAsQwen(err)
+    }
+  }
   const resp = await request(config, `/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
   return (await resp.json()) as QwenJob
 }
 
-export async function deleteQwenJob(config: AIConfig, id: string): Promise<void> {
+export async function deleteQwenJob(config: AIConfig, id: string, opts: BackendOpts = {}): Promise<void> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // §6：网关没有 fetch-and-delete（产物 72h 硬保护）；「丢弃」= 尽最大努力取消远端工作
+    await cancelNewApiTask(id).catch(() => undefined)
+    return
+  }
   await request(config, `/v1/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
@@ -381,7 +502,19 @@ export async function downloadQwenOutput(
   config: AIConfig,
   jobId: string,
   index: number,
+  opts: BackendOpts = {},
 ): Promise<{ bytes: Buffer; contentType: string }> {
+  if (backendOf(opts) === NEWAPI_BACKEND) {
+    // §4.2：客户端一律经宿主代理下载（/artifacts/{key}/content）；签名 URL 不出宿主
+    try {
+      const artifacts = await listNewApiArtifacts(jobId)
+      const artifact = artifacts[index]
+      if (!artifact) throw new NewApiError(410, 'output_gone', `new-api 任务没有产物 #${index}: ${jobId}`)
+      return await downloadNewApiArtifact(jobId, artifact.key)
+    } catch (err) {
+      rethrowAsQwen(err)
+    }
+  }
   const resp = await request(config, `/v1/jobs/${encodeURIComponent(jobId)}/outputs/${index}`, { timeoutMs: 120_000 })
   return {
     bytes: Buffer.from(await resp.arrayBuffer()),
@@ -389,7 +522,9 @@ export async function downloadQwenOutput(
   }
 }
 
-export async function getQwenCapacity(config: AIConfig): Promise<QwenCapacity> {
+export async function getQwenCapacity(config: AIConfig, opts: BackendOpts = {}): Promise<QwenCapacity> {
+  // 网关的 worker 是渠道内务，客户端没有容量视图（§6）：报一个合法的空形态
+  if (backendOf(opts) === NEWAPI_BACKEND) return newApiCapacityStub() as QwenCapacity
   const resp = await request(config, '/v1/capacity', { timeoutMs: 15_000 })
   return (await resp.json()) as QwenCapacity
 }
@@ -397,7 +532,10 @@ export async function getQwenCapacity(config: AIConfig): Promise<QwenCapacity> {
 export async function getQwenEstimate(
   config: AIConfig,
   params: { mode: QwenJobMode; width?: number; height?: number; references: number; model?: string | null },
+  opts: BackendOpts = {},
 ): Promise<QwenEstimateResult> {
+  // 网关不给客户端提交前估计：保守默认值（basis=gateway-default），真实 ETA 走 query 路由
+  if (backendOf(opts) === NEWAPI_BACKEND) return newApiEstimateStub('image') as QwenEstimateResult
   const query = new URLSearchParams({ mode: params.mode, references: String(params.references) })
   if (params.width) query.set('width', String(params.width))
   if (params.height) query.set('height', String(params.height))
