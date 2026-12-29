@@ -62,13 +62,33 @@ export function newApiKey(): string {
   return process.env.NEWAPI_API_KEY || ''
 }
 
-/** 图片/视频插件键：网关渠道/插件部署的选择；模型身份仍在请求体 model 字段里 */
+/** 图片/视频插件键：网关渠道/插件部署的选择；模型身份仍在请求体 model 字段里。
+ * 网关注册的插件是按模型家族分开的（joysort-qwen-image / joysort-h3-image /
+ * joysort-svg / joysort-h3-video），不存在 'image'/'video' 通用键——用默认值
+ * 提交会 400 "task plugin not found"。故按模型分发（见 *PluginKeyFor），
+ * 各家族可用独立 env 覆盖，NEWAPI_IMAGE_PLUGIN 仍可作为全局覆盖。 */
 export function imagePluginKey(): string {
-  return (process.env.NEWAPI_IMAGE_PLUGIN || 'image').trim()
+  return (process.env.NEWAPI_IMAGE_PLUGIN || 'joysort-qwen-image').trim()
 }
 
 export function videoPluginKey(): string {
-  return (process.env.NEWAPI_VIDEO_PLUGIN || 'video').trim()
+  return (process.env.NEWAPI_VIDEO_PLUGIN || 'joysort-h3-video').trim()
+}
+
+export function imagePluginKeyFor(model: string | undefined): string {
+  if ((process.env.NEWAPI_IMAGE_PLUGIN || '').trim()) return imagePluginKey()
+  const m = (model || '').toLowerCase()
+  if (m === 'unlimited-svg' || m.includes('svg')) {
+    return (process.env.NEWAPI_SVG_PLUGIN || 'joysort-svg').trim()
+  }
+  if (m.includes('h3')) {
+    return (process.env.NEWAPI_H3_IMAGE_PLUGIN || 'joysort-h3-image').trim()
+  }
+  return (process.env.NEWAPI_QWEN_IMAGE_PLUGIN || 'joysort-qwen-image').trim()
+}
+
+export function videoPluginKeyFor(_model?: string): string {
+  return videoPluginKey()
 }
 
 /** 结构化状态（query）路由模板：{task_id} 替换为公开任务 id；须与插件 manifest 的 query 路由一致 */
